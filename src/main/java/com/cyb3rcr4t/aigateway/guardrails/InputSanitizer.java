@@ -5,10 +5,6 @@ import org.springframework.stereotype.Component;
 import java.util.List;
 import java.util.regex.Pattern;
 
-/**
- * Blocks prompt-injection / secret-extraction payloads and masks PII
- * (emails, phone numbers, Indian PAN identifiers) before retrieval or LLM egress.
- */
 @Component
 public class InputSanitizer {
 

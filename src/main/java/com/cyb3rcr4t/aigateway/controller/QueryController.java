@@ -1,15 +1,22 @@
 package com.cyb3rcr4t.aigateway.controller;
 
-import com.cyb3rcr4t.aigateway.dto.Citation;
+import com.cyb3rcr4t.aigateway.dto.IngestDocumentRequest;
 import com.cyb3rcr4t.aigateway.dto.QueryRequest;
 import com.cyb3rcr4t.aigateway.dto.QueryResponse;
-import com.cyb3rcr4t.aigateway.guardrails.InputSanitizer;
+import com.cyb3rcr4t.aigateway.persistence.QueryTraceEntity;
+import com.cyb3rcr4t.aigateway.persistence.QueryTraceRepository;
 import com.cyb3rcr4t.aigateway.rag.HybridRetriever;
+import com.cyb3rcr4t.aigateway.rag.PolicyDocument;
+import com.cyb3rcr4t.aigateway.rag.PolicyIngestionService;
+import com.cyb3rcr4t.aigateway.service.AiQueryService;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import jakarta.validation.Valid;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
@@ -18,42 +25,39 @@ import java.util.List;
 @RequestMapping("/v1/ai")
 public class QueryController {
 
-    private final InputSanitizer sanitizer;
+    private final AiQueryService queryService;
+    private final PolicyIngestionService ingestionService;
     private final HybridRetriever retriever;
-    private final int defaultTopK;
+    private final QueryTraceRepository traceRepository;
 
     public QueryController(
-            InputSanitizer sanitizer,
+            AiQueryService queryService,
+            PolicyIngestionService ingestionService,
             HybridRetriever retriever,
-            @Value("${gateway.default-top-k:3}") int defaultTopK
+            QueryTraceRepository traceRepository
     ) {
-        this.sanitizer = sanitizer;
+        this.queryService = queryService;
+        this.ingestionService = ingestionService;
         this.retriever = retriever;
-        this.defaultTopK = defaultTopK;
+        this.traceRepository = traceRepository;
     }
 
     @PostMapping("/query")
+    @RateLimiter(name = "aiQuery")
     public QueryResponse query(@Valid @RequestBody QueryRequest request) {
-        long startNanos = System.nanoTime();
+        return queryService.execute(request);
+    }
 
-        InputSanitizer.SanitizedInput sanitized = sanitizer.sanitize(request.query());
-        int k = request.resolvedTopK(defaultTopK);
-        List<HybridRetriever.ScoredDocument> hits = retriever.retrieve(sanitized.text(), k);
+    @PostMapping("/documents")
+    @ResponseStatus(HttpStatus.CREATED)
+    public PolicyDocument ingestDocument(@Valid @RequestBody IngestDocumentRequest request) {
+        PolicyDocument saved = ingestionService.ingest(request);
+        retriever.invalidateCache();
+        return saved;
+    }
 
-        List<Citation> citations = hits.stream()
-                .map(hit -> new Citation(
-                        hit.document().id(),
-                        hit.document().title(),
-                        hit.score(),
-                        hit.document().content()
-                ))
-                .toList();
-
-        String answer = hits.isEmpty()
-                ? "Insufficient policy evidence to answer this request."
-                : "[" + hits.get(0).document().id() + "] " + hits.get(0).document().content();
-
-        long latencyMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
-        return new QueryResponse(answer, citations, sanitized.text(), sanitized.piiRedacted(), latencyMs);
+    @GetMapping("/traces")
+    public List<QueryTraceEntity> recentTraces() {
+        return traceRepository.findTop20ByOrderByCreatedAtDesc();
     }
 }
