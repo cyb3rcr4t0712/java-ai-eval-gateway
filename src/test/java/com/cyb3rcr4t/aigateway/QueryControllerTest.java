@@ -219,6 +219,25 @@ class QueryControllerTest {
 
         mockMvc.perform(get("/actuator/prometheus"))
                 .andExpect(status().isOk())
-                .andExpect(content().string(containsString("ai_gateway_hallucination_blocks_total")));
+                .andExpect(content().string(containsString("ai_gateway_hallucination_blocks_total")))
+                .andExpect(content().string(containsString("ai_gateway_eval_recall_at_3")));
+    }
+
+    @Test
+    void runsLiveEvaluationBenchmarkEndpoint() throws Exception {
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/v1/ai/eval"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.recallAt3").value(1.0))
+                .andExpect(jsonPath("$.injectionBlockRate").value(1.0))
+                .andExpect(jsonPath("$.hallucinationLeakRate").value(0.0))
+                .andExpect(jsonPath("$.totalRetrievalCases").value(6));
+    }
+
+    @Test
+    void exposesOpenApiDocumentation() throws Exception {
+        mockMvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("/v1/ai/query")))
+                .andExpect(content().string(containsString("/v1/ai/eval")));
     }
 }
