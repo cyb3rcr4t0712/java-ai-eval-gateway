@@ -1,5 +1,6 @@
 package com.cyb3rcr4t.aigateway.rag;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -10,12 +11,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
-/**
- * Pure-Java hybrid retriever combining BM25 lexical scoring and token-set Jaccard overlap
- * via Reciprocal Rank Fusion (RRF).
- */
 @Service
 public class HybridRetriever {
 
@@ -24,45 +22,39 @@ public class HybridRetriever {
     private static final double RRF_K = 60.0;
     private static final Pattern NON_ALNUM = Pattern.compile("[^a-z0-9]+");
 
-    private final List<IndexedDoc> index;
-    private final Map<String, Integer> documentFrequency;
-    private final double avgDocLength;
+    private final Supplier<List<PolicyDocument>> documentSupplier;
+    private volatile IndexSnapshot snapshot;
 
-    public HybridRetriever(PolicyCorpus corpus) {
-        List<PolicyDocument> docs = corpus.findAll();
-        this.index = new ArrayList<>(docs.size());
-        this.documentFrequency = new HashMap<>();
+    @Autowired
+    public HybridRetriever(PolicyIngestionService ingestionService) {
+        this.documentSupplier = ingestionService::loadAll;
+    }
 
-        long totalLength = 0;
-        for (PolicyDocument doc : docs) {
-            String fullText = doc.id() + " " + doc.title() + " " + String.join(" ", doc.tags()) + " " + doc.content();
-            List<String> tokens = tokenize(fullText);
-            Map<String, Integer> tf = new HashMap<>();
-            for (String token : tokens) {
-                tf.merge(token, 1, Integer::sum);
-            }
-            for (String uniqueToken : tf.keySet()) {
-                documentFrequency.merge(uniqueToken, 1, Integer::sum);
-            }
-            totalLength += tokens.size();
-            index.add(new IndexedDoc(doc, tf, tf.keySet(), tokens.size()));
-        }
-        this.avgDocLength = docs.isEmpty() ? 1.0 : (double) totalLength / docs.size();
+    public HybridRetriever(List<PolicyDocument> staticDocuments) {
+        this.documentSupplier = () -> staticDocuments;
+        this.snapshot = buildSnapshot(staticDocuments);
+    }
+
+    public void invalidateCache() {
+        this.snapshot = null;
     }
 
     public List<ScoredDocument> retrieve(String query, int topK) {
         List<String> queryTokens = tokenize(query);
-        if (queryTokens.isEmpty() || index.isEmpty()) {
+        IndexSnapshot current = getOrBuildSnapshot();
+        if (queryTokens.isEmpty() || current.docs().isEmpty()) {
             return List.of();
         }
+
+        List<IndexedDoc> docs = current.docs();
         Set<String> querySet = new HashSet<>(queryTokens);
 
-        List<ScoredDocId> bm25Ranked = new ArrayList<>(index.size());
-        List<ScoredDocId> jaccardRanked = new ArrayList<>(index.size());
+        List<ScoredDocId> bm25Ranked = new ArrayList<>(docs.size());
+        List<ScoredDocId> jaccardRanked = new ArrayList<>(docs.size());
 
-        for (int i = 0; i < index.size(); i++) {
-            IndexedDoc doc = index.get(i);
-            bm25Ranked.add(new ScoredDocId(i, bm25Score(queryTokens, doc)));
+        for (int i = 0; i < docs.size(); i++) {
+            IndexedDoc doc = docs.get(i);
+            bm25Ranked.add(new ScoredDocId(i, bm25Score(queryTokens, doc, current)));
             jaccardRanked.add(new ScoredDocId(i, jaccardScore(querySet, doc.uniqueTokens())));
         }
 
@@ -87,23 +79,59 @@ public class HybridRetriever {
                 .sorted(Map.Entry.<Integer, Double>comparingByValue().reversed())
                 .limit(topK)
                 .map(e -> new ScoredDocument(
-                        index.get(e.getKey()).document(),
+                        docs.get(e.getKey()).document(),
                         Math.round(e.getValue() * 10000.0) / 10000.0
                 ))
                 .toList();
     }
 
-    private double bm25Score(List<String> queryTokens, IndexedDoc doc) {
-        int n = index.size();
+    private IndexSnapshot getOrBuildSnapshot() {
+        IndexSnapshot current = this.snapshot;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            if (this.snapshot == null) {
+                this.snapshot = buildSnapshot(documentSupplier.get());
+            }
+            return this.snapshot;
+        }
+    }
+
+    private IndexSnapshot buildSnapshot(List<PolicyDocument> docs) {
+        List<IndexedDoc> indexed = new ArrayList<>(docs.size());
+        Map<String, Integer> documentFrequency = new HashMap<>();
+        long totalLength = 0;
+
+        for (PolicyDocument doc : docs) {
+            String fullText = doc.id() + " " + doc.title() + " " + String.join(" ", doc.tags()) + " " + doc.content();
+            List<String> tokens = tokenize(fullText);
+            Map<String, Integer> tf = new HashMap<>();
+            for (String token : tokens) {
+                tf.merge(token, 1, Integer::sum);
+            }
+            for (String uniqueToken : tf.keySet()) {
+                documentFrequency.merge(uniqueToken, 1, Integer::sum);
+            }
+            totalLength += tokens.size();
+            indexed.add(new IndexedDoc(doc, Map.copyOf(tf), Set.copyOf(tf.keySet()), tokens.size()));
+        }
+
+        double avgDocLength = docs.isEmpty() ? 1.0 : Math.max(1.0, (double) totalLength / docs.size());
+        return new IndexSnapshot(List.copyOf(indexed), Map.copyOf(documentFrequency), avgDocLength);
+    }
+
+    private double bm25Score(List<String> queryTokens, IndexedDoc doc, IndexSnapshot current) {
+        int corpusSize = current.docs().size();
         double score = 0.0;
         for (String term : queryTokens) {
             int tf = doc.termFreq().getOrDefault(term, 0);
             if (tf == 0) {
                 continue;
             }
-            int df = documentFrequency.getOrDefault(term, 0);
-            double idf = Math.log(1.0 + (n - df + 0.5) / (df + 0.5));
-            double denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc.length() / avgDocLength));
+            int df = current.documentFrequency().getOrDefault(term, 0);
+            double idf = Math.log(1.0 + (corpusSize - df + 0.5) / (df + 0.5));
+            double denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc.length() / current.avgDocLength()));
             score += idf * ((tf * (BM25_K1 + 1.0)) / denom);
         }
         return score;
@@ -136,6 +164,12 @@ public class HybridRetriever {
         }
         return tokens;
     }
+
+    private record IndexSnapshot(
+            List<IndexedDoc> docs,
+            Map<String, Integer> documentFrequency,
+            double avgDocLength
+    ) {}
 
     private record IndexedDoc(
             PolicyDocument document,

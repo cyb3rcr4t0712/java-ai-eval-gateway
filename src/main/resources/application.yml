@@ -1,16 +1,59 @@
 server:
-  port: 8080
+  port: ${PORT:8080}
 
 spring:
   application:
     name: java-ai-eval-gateway
+  datasource:
+    url: ${DATABASE_URL:jdbc:h2:mem:aigateway;MODE=PostgreSQL;DB_CLOSE_DELAY=-1}
+    username: ${DATABASE_USER:sa}
+    password: ${DATABASE_PASSWORD:}
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,metrics,prometheus
+  metrics:
+    tags:
+      application: ${spring.application.name}
 
 gateway:
   max-payload-bytes: 32768
   default-top-k: 3
+  llm:
+    base-url: ${LLM_BASE_URL:http://localhost:11434}
+    api-key: ${LLM_API_KEY:}
+    model: ${LLM_MODEL:llama3.1:8b}
+    timeout-ms: ${LLM_TIMEOUT_MS:5000}
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      llmGateway:
+        slidingWindowSize: 6
+        minimumNumberOfCalls: 3
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+        permittedNumberOfCallsInHalfOpenState: 2
+  retry:
+    instances:
+      llmGateway:
+        maxAttempts: 3
+        waitDuration: 150ms
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        retryExceptions:
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpServerErrorException
+          - com.cyb3rcr4t.aigateway.llm.LlmTransientException
+  ratelimiter:
+    instances:
+      aiQuery:
+        limitForPeriod: 60
+        limitRefreshPeriod: 60s
+        timeoutDuration: 0ms
