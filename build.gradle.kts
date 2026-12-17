@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.cyb3rcr4t"
-version = "0.2.0"
+version = "0.3.0"
 
 java {
     toolchain {
@@ -23,6 +23,10 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-data-jpa")
     implementation("org.springframework.boot:spring-boot-starter-aop")
+
+    implementation("org.flywaydb:flyway-core")
+    implementation("org.flywaydb:flyway-database-postgresql")
+    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:2.8.5")
 
     implementation("io.github.resilience4j:resilience4j-spring-boot3:2.2.0")
     implementation("io.micrometer:micrometer-registry-prometheus")
